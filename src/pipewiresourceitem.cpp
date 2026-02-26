@@ -16,13 +16,23 @@
 #include <QOpenGLTexture>
 #include <QPainter>
 #include <QQuickWindow>
+#include <QRunnable>
 #include <QSGImageNode>
+#include <QSGRendererInterface>
 #include <QSocketNotifier>
 #include <QThread>
+#include <QtGui/qvulkanfunctions.h>
+#include <QtGui/qvulkaninstance.h>
 #include <memory>
 #include <qpa/qplatformnativeinterface.h>
+#include <vulkan/vulkan.h>
 
 #include <EGL/eglext.h>
+#if QT_CONFIG(vulkan)
+#ifndef VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+#define VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT static_cast<VkImageTiling>(1000158000)
+#endif
+#endif
 #include <fcntl.h>
 #include <libdrm/drm_fourcc.h>
 #include <unistd.h>
@@ -46,6 +56,12 @@ public:
     bool m_allowDmaBuf = true;
     bool m_ready = false;
 
+    // Vulkan wrapping of dmabuf
+    VkImage m_vkImage = VK_NULL_HANDLE;
+    VkDeviceMemory m_vkMemory = VK_NULL_HANDLE;
+    VkDevice m_vkDevice = VK_NULL_HANDLE;
+    QVulkanInstance *m_vkInstance = nullptr; // not owned
+
     struct {
         QImage texture;
         std::optional<QPoint> position;
@@ -56,6 +72,37 @@ public:
     QRectF m_paintedRect;
 };
 
+class DiscardVulkanImageRunnable : public QRunnable
+{
+public:
+    DiscardVulkanImageRunnable(VkDevice device, VkImage image, VkDeviceMemory memory, PFN_vkDestroyImage pfnDestroyImage, PFN_vkFreeMemory pfnFreeMemory)
+        : m_device(device)
+        , m_image(image)
+        , m_memory(memory)
+        , m_pfnDestroyImage(pfnDestroyImage)
+        , m_pfnFreeMemory(pfnFreeMemory)
+    {
+    }
+
+    void run() override
+    {
+        if (m_device == VK_NULL_HANDLE)
+            return;
+        if (m_image != VK_NULL_HANDLE && m_pfnDestroyImage) {
+            m_pfnDestroyImage(m_device, m_image, nullptr);
+        }
+        if (m_memory != VK_NULL_HANDLE && m_pfnFreeMemory) {
+            m_pfnFreeMemory(m_device, m_memory, nullptr);
+        }
+    }
+
+private:
+    VkDevice m_device;
+    VkImage m_image;
+    VkDeviceMemory m_memory;
+    PFN_vkDestroyImage m_pfnDestroyImage;
+    PFN_vkFreeMemory m_pfnFreeMemory;
+};
 PipeWireSourceItem::PipeWireSourceItem(QQuickItem *parent)
     : QQuickItem(parent)
     , d(new PipeWireSourceItemPrivate)
@@ -93,10 +140,28 @@ void PipeWireSourceItem::itemChange(QQuickItem::ItemChange change, const QQuickI
 
 void PipeWireSourceItem::releaseResources()
 {
+    // Release Vulkan resources if any
+    if (window() && (d->m_vkImage != VK_NULL_HANDLE || d->m_vkMemory != VK_NULL_HANDLE)) {
+        QVulkanInstance *inst =
+            static_cast<QVulkanInstance *>(window()->rendererInterface()->getResource(window(), QSGRendererInterface::VulkanInstanceResource));
+        auto f = inst ? inst->functions() : nullptr;
+        PFN_vkDestroyImage pfnDestroyImage = nullptr;
+        PFN_vkFreeMemory pfnFreeMemory = nullptr;
+        if (f && d->m_vkDevice != VK_NULL_HANDLE) {
+            pfnDestroyImage = reinterpret_cast<PFN_vkDestroyImage>(f->vkGetDeviceProcAddr(d->m_vkDevice, "vkDestroyImage"));
+            pfnFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(f->vkGetDeviceProcAddr(d->m_vkDevice, "vkFreeMemory"));
+        }
+        window()->scheduleRenderJob(new DiscardVulkanImageRunnable(d->m_vkDevice, d->m_vkImage, d->m_vkMemory, pfnDestroyImage, pfnFreeMemory),
+                                    QQuickWindow::NoStage);
+        d->m_vkImage = VK_NULL_HANDLE;
+        d->m_vkMemory = VK_NULL_HANDLE;
+        d->m_vkDevice = VK_NULL_HANDLE;
+    }
 }
 
 void PipeWireSourceItem::invalidateSceneGraph()
 {
+
 }
 
 void PipeWireSourceItem::setFd(uint fd)
@@ -145,7 +210,15 @@ void PipeWireSourceItem::refresh()
         };
     } else {
         d->m_stream.reset(new PipeWireSourceStream(this));
-        d->m_stream->setAllowDmaBuf(d->m_allowDmaBuf);
+        // Prefer zero-copy via dmabuf on OpenGL and Vulkan; fall back on others
+        bool allowDmabuf = d->m_allowDmaBuf;
+        if (window()) {
+            const auto api = window()->rendererInterface()->graphicsApi();
+            if (api != QSGRendererInterface::OpenGL && api != QSGRendererInterface::Vulkan) {
+                allowDmabuf = false;
+            }
+        }
+        d->m_stream->setAllowDmaBuf(allowDmabuf);
         Q_EMIT streamSizeChanged();
         connect(d->m_stream.get(), &PipeWireSourceStream::streamParametersChanged, this, &PipeWireSourceItem::streamSizeChanged);
         connect(d->m_stream.get(), &PipeWireSourceStream::streamParametersChanged, this, &PipeWireSourceItem::usingDmaBufChanged);
@@ -336,66 +409,271 @@ void PipeWireSourceItem::updateTextureDmaBuf(const DmaBufAttributes &attribs, sp
         return;
     }
 
-    const auto openglContext = static_cast<QOpenGLContext *>(window()->rendererInterface()->getResource(window(), QSGRendererInterface::OpenGLContextResource));
-    if (!openglContext || !d->m_stream) {
-        qCWarning(PIPEWIRE_LOGGING) << "need a window and a context" << window();
+    // Ensure we have an active RHI-based scene graph and a valid stream
+    void *rhi = window()->rendererInterface()->getResource(window(), QSGRendererInterface::RhiResource);
+    if (!rhi || !d->m_stream) {
+        qCWarning(PIPEWIRE_LOGGING) << "Need a window and an RHI context" << window();
         return;
     }
 
-    d->m_createNextTexture = [this, format, attribs]() -> QSGTexture * {
-        const EGLDisplay display = static_cast<EGLDisplay>(QGuiApplication::platformNativeInterface()->nativeResourceForIntegration("egldisplay"));
-        const auto size = d->m_stream->size();
+    const auto api = window()->rendererInterface()->graphicsApi();
 
-        EGLImageKHR image = GLHelpers::createImage(display, attribs, PipeWireSourceStream::spaVideoFormatToDrmFormat(format), size, nullptr);
-        if (image == EGL_NO_IMAGE_KHR) {
-            QMetaObject::invokeMethod(
-                d->m_stream.get(),
-                [this, format, attribs]() {
-                    d->m_stream->renegotiateModifierFailed(format, attribs.modifier);
-                },
-                Qt::QueuedConnection);
-            return nullptr;
-        }
+    if (api == QSGRendererInterface::Vulkan) {
+        d->m_createNextTexture = [this, format, attribs]() -> QSGTexture * {
+            QVulkanInstance *inst =
+                static_cast<QVulkanInstance *>(window()->rendererInterface()->getResource(window(), QSGRendererInterface::VulkanInstanceResource));
+            VkDevice device = reinterpret_cast<VkDevice>(window()->rendererInterface()->getResource(window(), QSGRendererInterface::DeviceResource));
+            VkPhysicalDevice phys =
+                reinterpret_cast<VkPhysicalDevice>(window()->rendererInterface()->getResource(window(), QSGRendererInterface::PhysicalDeviceResource));
+            auto renegotiate = [&]() -> QSGTexture * {
+                QMetaObject::invokeMethod(
+                    d->m_stream.get(),
+                    [this, format, attribs]() {
+                        d->m_stream->renegotiateModifierFailed(format, attribs.modifier);
+                    },
+                    Qt::QueuedConnection);
+                return nullptr;
+            };
+            if (!inst || device == VK_NULL_HANDLE || phys == VK_NULL_HANDLE) {
+                qCWarning(PIPEWIRE_LOGGING) << "Vulkan resources not available";
+                return renegotiate();
+            }
 
-        // One raw QOpenGLTexture is used for all QSGTextures
-        auto sharedTex = d->m_sharedGlTex.lock();
-        if (!sharedTex) {
-            auto raw = std::make_shared<QOpenGLTexture>(QOpenGLTexture::Target2D);
-            bool created = raw->create();
-            Q_ASSERT(created);
-            sharedTex = raw;
-            d->m_sharedGlTex = sharedTex;
-        }
+            const auto size = d->m_stream->size();
+            if (attribs.planes.size() != 1 || attribs.modifier == DRM_FORMAT_MOD_INVALID) {
+                return renegotiate();
+            }
 
-        GLHelpers::initDebugOutput();
-        sharedTex->bind();
-        glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)image);
-        sharedTex->setWrapMode(QOpenGLTexture::ClampToEdge);
-        sharedTex->setMinMagFilters(QOpenGLTexture::Linear, QOpenGLTexture::Linear);
-        sharedTex->release();
-        sharedTex->setSize(size.width(), size.height());
+            auto f = inst->functions();
 
-        const int textureId = sharedTex->textureId();
-        const QQuickWindow::CreateTextureOption textureOption =
-            (format == SPA_VIDEO_FORMAT_ARGB || format == SPA_VIDEO_FORMAT_BGRA) ? QQuickWindow::TextureHasAlphaChannel : QQuickWindow::TextureIsOpaque;
-        QSGTexture *tex = QNativeInterface::QSGOpenGLTexture::fromNative(textureId, window(), size, textureOption);
-
-        QObject::connect(
-            tex,
-            &QObject::destroyed,
-            tex,
-            [sharedTex, image, display]() {
-                // sharedTex is captured so it gets destroyed when the texture replaces and the lambda goes out of scope
-                if (image != EGL_NO_IMAGE_KHR) {
-                    eglDestroyImageKHR(display, image);
+            auto spaToVk = [](spa_video_format f) -> VkFormat {
+                switch (f) {
+                case SPA_VIDEO_FORMAT_BGRA:
+                case SPA_VIDEO_FORMAT_ARGB:
+                    return VK_FORMAT_B8G8R8A8_UNORM;
+                case SPA_VIDEO_FORMAT_RGBA:
+                case SPA_VIDEO_FORMAT_ABGR:
+                    return VK_FORMAT_R8G8B8A8_UNORM;
+                case SPA_VIDEO_FORMAT_BGRx:
+                    return VK_FORMAT_B8G8R8A8_UNORM;
+                case SPA_VIDEO_FORMAT_RGBx:
+                    return VK_FORMAT_R8G8B8A8_UNORM;
+                default:
+                    return VK_FORMAT_UNDEFINED;
                 }
-            },
-            Qt::DirectConnection);
+            };
 
-        return tex;
-    };
+            VkFormat vkFormat = spaToVk(format);
+            if (vkFormat == VK_FORMAT_UNDEFINED) {
+                return renegotiate();
+            }
 
-    setReady(true);
+            VkSubresourceLayout planeLayout{
+                .offset = attribs.planes[0].offset,
+                .rowPitch = attribs.planes[0].stride,
+            };
+
+            VkImageDrmFormatModifierExplicitCreateInfoEXT drmInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+                .drmFormatModifier = attribs.modifier,
+                .drmFormatModifierPlaneCount = 1,
+                .pPlaneLayouts = &planeLayout,
+            };
+
+            VkExternalMemoryImageCreateInfo extMemInfo{
+                .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                .pNext = &drmInfo,
+                .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            };
+
+            VkImageCreateInfo ci{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .pNext = &extMemInfo,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = vkFormat,
+                .extent = {static_cast<uint32_t>(size.width()), static_cast<uint32_t>(size.height()), 1u},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+
+            VkImage image = VK_NULL_HANDLE;
+            auto pfnCreateImage = reinterpret_cast<PFN_vkCreateImage>(f->vkGetDeviceProcAddr(device, "vkCreateImage"));
+            auto pfnGetImageMemReq = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(f->vkGetDeviceProcAddr(device, "vkGetImageMemoryRequirements"));
+            auto pfnAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(f->vkGetDeviceProcAddr(device, "vkAllocateMemory"));
+            auto pfnBindImageMemory = reinterpret_cast<PFN_vkBindImageMemory>(f->vkGetDeviceProcAddr(device, "vkBindImageMemory"));
+            auto pfnGetMemoryFdProperties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(f->vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR"));
+            auto pfnDestroyImage = reinterpret_cast<PFN_vkDestroyImage>(f->vkGetDeviceProcAddr(device, "vkDestroyImage"));
+            auto pfnFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(f->vkGetDeviceProcAddr(device, "vkFreeMemory"));
+            if (!pfnCreateImage || !pfnGetImageMemReq || !pfnAllocateMemory || !pfnBindImageMemory || !pfnGetMemoryFdProperties) {
+                qCWarning(PIPEWIRE_LOGGING) << "Failed to resolve required Vulkan device functions";
+                return renegotiate();
+            }
+
+            if (pfnCreateImage(device, &ci, nullptr, &image) != VK_SUCCESS || image == VK_NULL_HANDLE) {
+                qCWarning(PIPEWIRE_LOGGING) << "vkCreateImage failed for dmabuf";
+                return renegotiate();
+            }
+
+            VkMemoryRequirements memReq{};
+            pfnGetImageMemReq(device, image, &memReq);
+            // Vulkan takes ownership of an imported fd on successful allocation.
+            // Keep PipeWire's buffer fd alive by importing a duplicate.
+            const int importFd = dup(attribs.planes[0].fd);
+            if (importFd < 0) {
+                qCWarning(PIPEWIRE_LOGGING) << "Failed to duplicate dmabuf fd";
+                if (pfnDestroyImage)
+                    pfnDestroyImage(device, image, nullptr);
+                return renegotiate();
+            }
+
+            VkMemoryFdPropertiesKHR fdProperties{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+            };
+            const VkResult fdPropertiesResult = pfnGetMemoryFdProperties(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, importFd, &fdProperties);
+            if (fdPropertiesResult != VK_SUCCESS) {
+                qCWarning(PIPEWIRE_LOGGING) << "vkGetMemoryFdPropertiesKHR failed for dmabuf";
+                close(importFd);
+                if (pfnDestroyImage)
+                    pfnDestroyImage(device, image, nullptr);
+                return renegotiate();
+            }
+
+            VkPhysicalDeviceMemoryProperties memProps{};
+            f->vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
+            const uint32_t compatibleMemoryTypes = memReq.memoryTypeBits & fdProperties.memoryTypeBits;
+            uint32_t memTypeIndex = UINT32_MAX;
+            for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+                if ((compatibleMemoryTypes & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                    memTypeIndex = i;
+                    break;
+                }
+            }
+            if (memTypeIndex == UINT32_MAX) {
+                for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+                    if (compatibleMemoryTypes & (1u << i)) {
+                        memTypeIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (memTypeIndex == UINT32_MAX) {
+                qCWarning(PIPEWIRE_LOGGING) << "No suitable memory type for dmabuf image";
+                close(importFd);
+                if (pfnDestroyImage)
+                    pfnDestroyImage(device, image, nullptr);
+                return renegotiate();
+            }
+
+            VkImportMemoryFdInfoKHR importInfo{
+                .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                .fd = importFd,
+            };
+
+            VkMemoryAllocateInfo ai{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = &importInfo,
+                .allocationSize = memReq.size,
+                .memoryTypeIndex = memTypeIndex,
+            };
+
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            if (pfnAllocateMemory(device, &ai, nullptr, &memory) != VK_SUCCESS || memory == VK_NULL_HANDLE) {
+                qCWarning(PIPEWIRE_LOGGING) << "vkAllocateMemory failed for dmabuf";
+                close(importFd);
+                if (pfnDestroyImage)
+                    pfnDestroyImage(device, image, nullptr);
+                return renegotiate();
+            }
+
+            if (pfnBindImageMemory(device, image, memory, 0) != VK_SUCCESS) {
+                qCWarning(PIPEWIRE_LOGGING) << "vkBindImageMemory failed";
+                if (pfnFreeMemory)
+                    pfnFreeMemory(device, memory, nullptr);
+                if (pfnDestroyImage)
+                    pfnDestroyImage(device, image, nullptr);
+                return renegotiate();
+            }
+
+            if (d->m_vkImage != VK_NULL_HANDLE || d->m_vkMemory != VK_NULL_HANDLE) {
+                window()->scheduleRenderJob(new DiscardVulkanImageRunnable(device, d->m_vkImage, d->m_vkMemory, pfnDestroyImage, pfnFreeMemory),
+                                            QQuickWindow::NoStage);
+            }
+            d->m_vkDevice = device;
+            d->m_vkImage = image;
+            d->m_vkMemory = memory;
+
+            QQuickWindow::CreateTextureOption textureOption =
+                (format == SPA_VIDEO_FORMAT_ARGB || format == SPA_VIDEO_FORMAT_BGRA) ? QQuickWindow::TextureHasAlphaChannel : QQuickWindow::TextureIsOpaque;
+            return QNativeInterface::QSGVulkanTexture::fromNative(image, VK_IMAGE_LAYOUT_GENERAL, window(), size, textureOption);
+        };
+
+        setReady(true);
+        return;
+    }
+
+    if (api == QSGRendererInterface::OpenGL) {
+        d->m_createNextTexture = [this, format, attribs]() -> QSGTexture * {
+            const EGLDisplay display = static_cast<EGLDisplay>(QGuiApplication::platformNativeInterface()->nativeResourceForIntegration("egldisplay"));
+            const auto size = d->m_stream->size();
+
+            EGLImageKHR image = GLHelpers::createImage(display, attribs, PipeWireSourceStream::spaVideoFormatToDrmFormat(format), size, nullptr);
+            if (image == EGL_NO_IMAGE_KHR) {
+                QMetaObject::invokeMethod(
+                    d->m_stream.get(),
+                    [this, format, attribs]() {
+                        d->m_stream->renegotiateModifierFailed(format, attribs.modifier);
+                    },
+                    Qt::QueuedConnection);
+                return nullptr;
+            }
+
+            // One raw QOpenGLTexture is used for all QSGTextures
+            auto sharedTex = d->m_sharedGlTex.lock();
+            if (!sharedTex) {
+                auto raw = std::make_shared<QOpenGLTexture>(QOpenGLTexture::Target2D);
+                bool created = raw->create();
+                Q_ASSERT(created);
+                sharedTex = raw;
+                d->m_sharedGlTex = sharedTex;
+            }
+
+            GLHelpers::initDebugOutput();
+            sharedTex->bind();
+            glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)image);
+            sharedTex->setWrapMode(QOpenGLTexture::ClampToEdge);
+            sharedTex->setMinMagFilters(QOpenGLTexture::Linear, QOpenGLTexture::Linear);
+            sharedTex->release();
+            sharedTex->setSize(size.width(), size.height());
+
+            const int textureId = sharedTex->textureId();
+            const QQuickWindow::CreateTextureOption textureOption =
+                (format == SPA_VIDEO_FORMAT_ARGB || format == SPA_VIDEO_FORMAT_BGRA) ? QQuickWindow::TextureHasAlphaChannel : QQuickWindow::TextureIsOpaque;
+            QSGTexture *tex = QNativeInterface::QSGOpenGLTexture::fromNative(textureId, window(), size, textureOption);
+
+            QObject::connect(
+                tex,
+                &QObject::destroyed,
+                tex,
+                [sharedTex, image, display]() {
+                    // sharedTex is captured so it gets destroyed when the texture replaces and the lambda goes out of scope
+                    if (image != EGL_NO_IMAGE_KHR) {
+                        eglDestroyImageKHR(display, image);
+                    }
+                },
+                Qt::DirectConnection);
+
+            return tex;
+        };
+
+        setReady(true);
+        return;
+    }
 }
 
 void PipeWireSourceItem::updateTextureImage(const std::shared_ptr<PipeWireFrameData> &data)
