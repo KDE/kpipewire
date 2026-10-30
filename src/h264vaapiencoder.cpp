@@ -98,7 +98,18 @@ bool H264VAAPIEncoder::initialize(const QSize &size)
     outputs->next = nullptr;
 
     const auto colorRange = m_colorRange == PipeWireBaseEncodedStream::ColorRange::Full ? "full"s : "limited"s;
-    const auto filterGraph = std::format("hwmap=mode=direct:derive_device=vaapi,scale_vaapi=format=nv12:mode=fast:out_range={}", colorRange);
+    // Without an explicit colour standard ffmpeg passes VAProcColorStandardNone and drivers
+    // such as iHD ignore out_range. RDP clients decode AVC420 as BT.709.
+    const auto filterGraph = std::format(
+        "hwmap=mode=direct:"
+        "derive_device=vaapi,scale_vaapi=format=nv12:"
+        "mode=fast:"
+        "out_range={}:"
+        "out_color_matrix=bt709:"
+        "out_color_primaries=bt709:"
+        // ffmpeg's name for gamma 2.2
+        "out_color_transfer=bt470m",
+        colorRange);
 
     ret = avfilter_graph_parse(m_avFilterGraph, filterGraph.data(), outputs, inputs, NULL);
     if (ret < 0) {
