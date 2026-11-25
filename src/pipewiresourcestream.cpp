@@ -399,7 +399,10 @@ PipeWireFrameData::PipeWireFrameData(spa_video_format format, void *data, QSize 
     , stride(stride)
     , cleanup(cleanup)
 {
-    cleanup->ref();
+    // There is nothing to clean up for SPA_DATA_MemPtr buffers.
+    if (cleanup) {
+        cleanup->ref();
+    }
 }
 
 PipeWireFrameData::~PipeWireFrameData()

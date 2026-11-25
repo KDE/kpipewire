@@ -34,7 +34,9 @@ QImage::Format SpaToQImageFormat(quint32 format)
 
 QImage PWHelpers::SpaBufferToQImage(const uchar *data, int width, int height, qsizetype bytesPerLine, spa_video_format format, PipeWireFrameCleanupFunction *c)
 {
-    c->ref();
+    if (c) {
+        c->ref();
+    }
     switch (format) {
     case SPA_VIDEO_FORMAT_BGRx:
     case SPA_VIDEO_FORMAT_BGRA:
