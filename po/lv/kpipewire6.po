@@ -40,4 +40,4 @@ msgstr "Neizdevās savienoties ar „PipeWire“"
 #: pipewirecore.cpp:131
 #, kde-format
 msgid "Failed to start main PipeWire loop"
-msgstr "Neizdevās uzsākt „PipeWire“ ciklu"
+msgstr "Neizdevās palaist galveno „PipeWire“ ciklu"
