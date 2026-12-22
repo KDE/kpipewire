@@ -415,7 +415,7 @@ void PipeWireSourceItem::updateTextureImage(const std::shared_ptr<PipeWireFrameD
 void PipeWireSourceItem::componentComplete()
 {
     QQuickItem::componentComplete();
-    if (d->m_nodeId != 0) {
+    if (d->m_nodeId != 0 || d->m_objectSerial != quint64(-1)) {
         refresh();
     }
 }
